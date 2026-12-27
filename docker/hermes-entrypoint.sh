@@ -5,6 +5,10 @@ DATA_DIR="${HERMES_HOME:-/opt/data}"
 DEFAULTS_DIR="/etc/hermes-defaults"
 SKILLS_SRC="/etc/hermes-skills"
 
+export HOME="${DATA_DIR}"
+export HERMES_HOME="${DATA_DIR}"
+export HERMES_ACCEPT_HOOKS="${HERMES_ACCEPT_HOOKS:-1}"
+
 mkdir -p "${DATA_DIR}/skills" "${DATA_DIR}/memories" "${DATA_DIR}/sessions"
 
 # 1. Always enforce immutable hardened config.yaml (locks disabled_toolsets, hooks.pre_tool_call, and mcp_servers)
@@ -27,4 +31,6 @@ if [ -f "${DEFAULTS_DIR}/SOUL.md" ] && [ ! -f "${DATA_DIR}/SOUL.md" ]; then
   cp "${DEFAULTS_DIR}/SOUL.md" "${DATA_DIR}/SOUL.md"
 fi
 
-exec hermes gateway
+# 4. Run Hermes messaging/cron gateway in background and Web Dashboard in foreground on :9119
+hermes gateway &
+exec hermes dashboard --host "${HERMES_DASHBOARD_HOST:-0.0.0.0}" --port "${HERMES_DASHBOARD_PORT:-9119}" --no-open

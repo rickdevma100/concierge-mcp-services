@@ -28,11 +28,11 @@ GOOGLE_OAUTH_CLIENT_SECRET = os.getenv("GOOGLE_OAUTH_CLIENT_SECRET", "")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_ALLOWED_USER_ID = os.getenv("TELEGRAM_ALLOWED_USER_ID", "")
 
+# Least-privilege Google scopes: Gmail read + draft only (NO gmail.send, NO gmail.modify) + Calendar events
 GOOGLE_SCOPES = " ".join([
     "https://www.googleapis.com/auth/gmail.readonly",
     "https://www.googleapis.com/auth/gmail.compose",
-    "https://www.googleapis.com/auth/gmail.send",
-    "https://www.googleapis.com/auth/calendar",
+    "https://www.googleapis.com/auth/calendar.events",
 ])
 
 engine = create_db_engine()
@@ -162,11 +162,12 @@ async def google_oauth_complete(
 
     enc_access = encrypt_secret(tokens["access_token"], OAUTH_DB_ENCRYPTION_KEY)
     enc_refresh = encrypt_secret(tokens.get("refresh_token", ""), OAUTH_DB_ENCRYPTION_KEY)
+    expires_in = int(tokens.get("expires_in", 3500))
     with engine.begin() as conn:
         conn.execute(
             text("""
-                INSERT INTO oauth_credentials (provider, scopes, encrypted_access_token, encrypted_refresh_token)
-                VALUES ('google', :scopes, :access, :refresh)
+                INSERT INTO oauth_credentials (provider, scopes, encrypted_access_token, encrypted_refresh_token, expires_at)
+                VALUES ('google', :scopes, :access, :refresh, NOW() + (:expires_in * INTERVAL '1 second'))
                 ON CONFLICT (provider) DO UPDATE
                 SET scopes = EXCLUDED.scopes,
                     encrypted_access_token = EXCLUDED.encrypted_access_token,
@@ -174,9 +175,10 @@ async def google_oauth_complete(
                         WHEN EXCLUDED.encrypted_refresh_token <> '' THEN EXCLUDED.encrypted_refresh_token
                         ELSE oauth_credentials.encrypted_refresh_token
                     END,
+                    expires_at = EXCLUDED.expires_at,
                     updated_at = NOW()
             """),
-            {"scopes": GOOGLE_SCOPES, "access": enc_access, "refresh": enc_refresh},
+            {"scopes": GOOGLE_SCOPES, "access": enc_access, "refresh": enc_refresh, "expires_in": expires_in},
         )
     return {"status": "connected", "provider": "google", "tenant": TENANT_SLUG}
 

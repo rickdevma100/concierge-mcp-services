@@ -98,7 +98,7 @@ def upgrade() -> None:
             document_id UUID NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
             chunk_index INT NOT NULL,
             content TEXT NOT NULL,
-            embedding vector(768),
+            embedding vector(384),
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
         CREATE INDEX IF NOT EXISTS idx_document_chunks_hnsw

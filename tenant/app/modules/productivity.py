@@ -1,57 +1,115 @@
-"""Productivity Concierge MCP tools: Gmail, Google Calendar, Meeting Briefs, and Reminders.
+"""Productivity Concierge MCP tools: Gmail (read + direct draft only, NO send/delete) & Google Calendar (read + approval-gated writes).
 
-Read & draft actions execute immediately.
-Mutating external actions (gmail_send_email, calendar_create_event) are gated through ApprovalGate.
+Security contract:
+- Gmail NEVER exposes send, delete, trash, or modify tools. Only read + create_draft exist.
+- Google Calendar reads execute directly; create/update/delete strictly pause at ApprovalGate.
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from typing import Any
+import base64
+import os
+from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
+from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import text
-from sqlalchemy.engine import Engine
+import httpx
 
 from ..approval_gate import ApprovalGate
+from ..crypto import decrypt_secret, encrypt_secret
+
+if TYPE_CHECKING:
+    from sqlalchemy.engine import Engine
+
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
+CALENDAR_API_BASE = "https://www.googleapis.com/calendar/v3/calendars/primary"
 
 TOOLS_SCHEMA = [
     {
         "name": "gmail_list_recent",
-        "description": "List recent emails from the client's connected Gmail account.",
+        "description": "Read-only: list recent emails (id, from, subject, date, snippet) from the client's connected Gmail account.",
         "inputSchema": {
             "type": "object",
-            "properties": {"query": {"type": "string", "default": "is:unread"}, "max_results": {"type": "integer", "default": 10}},
+            "properties": {
+                "query": {"type": "string", "default": "is:unread"},
+                "max_results": {"type": "integer", "default": 10},
+            },
+        },
+    },
+    {
+        "name": "gmail_get_message",
+        "description": "Read-only: fetch the headers and plain-text body of a specific Gmail message by ID.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["message_id"],
+            "properties": {"message_id": {"type": "string"}},
         },
     },
     {
         "name": "gmail_create_draft",
-        "description": "Create a Gmail draft (non-destructive; does not send).",
+        "description": "Save a reply/new email directly into the client's Gmail Drafts folder (NEVER sends the email).",
         "inputSchema": {
             "type": "object",
             "required": ["to", "subject", "body"],
-            "properties": {"to": {"type": "string"}, "subject": {"type": "string"}, "body": {"type": "string"}},
+            "properties": {
+                "to": {"type": "string"},
+                "subject": {"type": "string"},
+                "body": {"type": "string"},
+                "thread_id": {"type": "string", "description": "Optional Gmail threadId to attach draft as a reply"},
+            },
         },
     },
     {
-        "name": "gmail_send_email",
-        "description": "Queue an outbound email for explicit client approval before sending via Gmail.",
+        "name": "calendar_list_events",
+        "description": "Read-only: list upcoming Google Calendar events for meeting briefs and daily planning.",
         "inputSchema": {
             "type": "object",
-            "required": ["to", "subject", "body"],
-            "properties": {"to": {"type": "string"}, "subject": {"type": "string"}, "body": {"type": "string"}},
+            "properties": {
+                "days_ahead": {"type": "integer", "default": 7},
+                "max_results": {"type": "integer", "default": 15},
+            },
         },
     },
     {
         "name": "calendar_create_event",
-        "description": "Queue a Google Calendar event creation for explicit client approval.",
+        "description": "Queue a Google Calendar event creation for explicit client approval before writing.",
         "inputSchema": {
             "type": "object",
             "required": ["title", "start_iso", "end_iso"],
             "properties": {
                 "title": {"type": "string"},
+                "start_iso": {"type": "string", "description": "RFC3339 timestamp, e.g. 2026-12-28T15:00:00+05:30"},
+                "end_iso": {"type": "string", "description": "RFC3339 timestamp, e.g. 2026-12-28T15:30:00+05:30"},
+                "description": {"type": "string", "default": ""},
+                "attendees": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+    },
+    {
+        "name": "calendar_update_event",
+        "description": "Queue a Google Calendar event update for explicit client approval.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["event_id"],
+            "properties": {
+                "event_id": {"type": "string"},
+                "title": {"type": "string"},
                 "start_iso": {"type": "string"},
                 "end_iso": {"type": "string"},
-                "attendees": {"type": "array", "items": {"type": "string"}},
+                "description": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "calendar_delete_event",
+        "description": "Queue a Google Calendar event deletion for explicit client approval.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["event_id"],
+            "properties": {
+                "event_id": {"type": "string"},
+                "summary": {"type": "string", "default": ""},
             },
         },
     },
@@ -72,30 +130,169 @@ TOOLS_SCHEMA = [
 ]
 
 
+async def _get_google_access_token(engine: Engine) -> str | None:
+    """Load encrypted Google OAuth credentials from tenant Postgres, refreshing automatically if expired."""
+    from sqlalchemy import text
+
+    fernet_key = os.getenv("OAUTH_DB_ENCRYPTION_KEY", "")
+    client_id = os.getenv("GOOGLE_OAUTH_CLIENT_ID", "")
+    client_secret = os.getenv("GOOGLE_OAUTH_CLIENT_SECRET", "")
+
+    with engine.connect() as conn:
+        row = conn.execute(
+            text("""
+                SELECT encrypted_access_token, encrypted_refresh_token, expires_at
+                FROM oauth_credentials
+                WHERE provider = 'google'
+            """)
+        ).mappings().first()
+
+    if not row or not fernet_key:
+        return None
+
+    access_token = decrypt_secret(row["encrypted_access_token"], fernet_key)
+    refresh_token = decrypt_secret(row["encrypted_refresh_token"], fernet_key) if row["encrypted_refresh_token"] else ""
+    expires_at = row["expires_at"]
+    now = datetime.now(timezone.utc)
+
+    needs_refresh = expires_at is None or (
+        (expires_at.replace(tzinfo=timezone.utc) if expires_at.tzinfo is None else expires_at)
+        <= now + timedelta(seconds=60)
+    )
+    if not needs_refresh:
+        return access_token
+
+    if not refresh_token or not client_id or not client_secret:
+        return access_token
+
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.post(
+            GOOGLE_TOKEN_URL,
+            data={
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "refresh_token": refresh_token,
+                "grant_type": "refresh_token",
+            },
+        )
+        resp.raise_for_status()
+        refreshed = resp.json()
+
+    new_access = refreshed["access_token"]
+    new_expires = now + timedelta(seconds=int(refreshed.get("expires_in", 3500)))
+    with engine.begin() as conn:
+        conn.execute(
+            text("""
+                UPDATE oauth_credentials
+                SET encrypted_access_token = :enc_access,
+                    expires_at = :expires_at,
+                    updated_at = NOW()
+                WHERE provider = 'google'
+            """),
+            {"enc_access": encrypt_secret(new_access, fernet_key), "expires_at": new_expires},
+        )
+    return new_access
+
+
+def _extract_plain_body(payload: dict[str, Any]) -> str:
+    """Recursively extract text/plain body from a Gmail API message payload."""
+    mime = payload.get("mimeType", "")
+    body_data = (payload.get("body") or {}).get("data")
+    if mime == "text/plain" and body_data:
+        padded = body_data + "=" * (-len(body_data) % 4)
+        return base64.urlsafe_b64decode(padded).decode("utf-8", errors="replace")
+    for part in payload.get("parts") or []:
+        text_body = _extract_plain_body(part)
+        if text_body:
+            return text_body
+    if body_data:
+        padded = body_data + "=" * (-len(body_data) % 4)
+        return base64.urlsafe_b64decode(padded).decode("utf-8", errors="replace")
+    return ""
+
+
 def register_productivity_executors(gate: ApprovalGate, engine: Engine) -> None:
-    async def _exec_send_email(payload: dict[str, Any]) -> dict[str, Any]:
-        # Production hook: decrypt Google refresh token from oauth_credentials and POST to Gmail API.
-        return {"sent": True, "to": payload["to"], "subject": payload["subject"], "executed_at": datetime.now(timezone.utc).isoformat()}
-
     async def _exec_create_event(payload: dict[str, Any]) -> dict[str, Any]:
-        # Production hook: decrypt Google refresh token from oauth_credentials and POST to Calendar API.
-        return {"created": True, "title": payload["title"], "start_iso": payload["start_iso"]}
+        token = await _get_google_access_token(engine)
+        if not token:
+            raise RuntimeError("Google account not connected.")
+        body: dict[str, Any] = {
+            "summary": payload["title"],
+            "description": payload.get("description", ""),
+            "start": {"dateTime": payload["start_iso"]},
+            "end": {"dateTime": payload["end_iso"]},
+        }
+        if payload.get("attendees"):
+            body["attendees"] = [{"email": email} for email in payload["attendees"]]
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(
+                f"{CALENDAR_API_BASE}/events",
+                headers={"Authorization": f"Bearer {token}"},
+                json=body,
+            )
+            resp.raise_for_status()
+            created = resp.json()
+        return {"created": True, "event_id": created.get("id"), "html_link": created.get("htmlLink")}
 
-    gate.register_executor("gmail_send_email", _exec_send_email)
+    async def _exec_update_event(payload: dict[str, Any]) -> dict[str, Any]:
+        token = await _get_google_access_token(engine)
+        if not token:
+            raise RuntimeError("Google account not connected.")
+        patch: dict[str, Any] = {}
+        if payload.get("title"):
+            patch["summary"] = payload["title"]
+        if payload.get("description") is not None:
+            patch["description"] = payload["description"]
+        if payload.get("start_iso"):
+            patch["start"] = {"dateTime": payload["start_iso"]}
+        if payload.get("end_iso"):
+            patch["end"] = {"dateTime": payload["end_iso"]}
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.patch(
+                f"{CALENDAR_API_BASE}/events/{payload['event_id']}",
+                headers={"Authorization": f"Bearer {token}"},
+                json=patch,
+            )
+            resp.raise_for_status()
+            updated = resp.json()
+        return {"updated": True, "event_id": updated.get("id"), "html_link": updated.get("htmlLink")}
+
+    async def _exec_delete_event(payload: dict[str, Any]) -> dict[str, Any]:
+        token = await _get_google_access_token(engine)
+        if not token:
+            raise RuntimeError("Google account not connected.")
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.delete(
+                f"{CALENDAR_API_BASE}/events/{payload['event_id']}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            resp.raise_for_status()
+        return {"deleted": True, "event_id": payload["event_id"]}
+
     gate.register_executor("calendar_create_event", _exec_create_event)
+    gate.register_executor("calendar_update_event", _exec_update_event)
+    gate.register_executor("calendar_delete_event", _exec_delete_event)
 
 
 async def handle_productivity_tool(
     name: str, args: dict[str, Any], engine: Engine, gate: ApprovalGate
 ) -> dict[str, Any]:
-    if name == "gmail_send_email":
-        summary = f"Send email to {args['to']} — Subject: {args['subject']}"
-        return await gate.request_approval("gmail_send_email", summary, args)
+    from sqlalchemy import text
 
+    # Calendar mutating actions strictly pause at ApprovalGate
     if name == "calendar_create_event":
         summary = f"Create calendar event '{args['title']}' ({args['start_iso']} -> {args['end_iso']})"
         return await gate.request_approval("calendar_create_event", summary, args)
 
+    if name == "calendar_update_event":
+        summary = f"Update calendar event {args['event_id']} ({args.get('title', 'details updated')})"
+        return await gate.request_approval("calendar_update_event", summary, args)
+
+    if name == "calendar_delete_event":
+        summary = f"Delete calendar event {args['event_id']} {args.get('summary', '')}".strip()
+        return await gate.request_approval("calendar_delete_event", summary, args)
+
+    # Local reminders in tenant Postgres
     if name == "reminder_create":
         with engine.begin() as conn:
             row = conn.execute(
@@ -128,16 +325,119 @@ async def handle_productivity_tool(
             ]
         }
 
-    if name in {"gmail_list_recent", "gmail_create_draft"}:
-        with engine.connect() as conn:
-            cred = conn.execute(
-                text("SELECT provider, updated_at FROM oauth_credentials WHERE provider = 'google'")
-            ).mappings().first()
-        if not cred:
-            return {
-                "connected": False,
-                "message": "Google account not connected yet. Direct the client to /connect/google on their silo URL.",
+    # Google API-backed tools (Gmail read + direct draft only; Calendar read)
+    token = await _get_google_access_token(engine)
+    if not token:
+        return {
+            "connected": False,
+            "message": "Google account not connected yet. Direct the client to /connect/google on their silo URL.",
+        }
+    headers = {"Authorization": f"Bearer {token}"}
+
+    if name == "gmail_list_recent":
+        query = args.get("query", "is:unread")
+        max_results = min(int(args.get("max_results", 10)), 25)
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.get(
+                f"{GMAIL_API_BASE}/messages",
+                headers=headers,
+                params={"q": query, "maxResults": max_results},
+            )
+            resp.raise_for_status()
+            msg_refs = resp.json().get("messages") or []
+            messages = []
+            for ref in msg_refs:
+                m_resp = await client.get(
+                    f"{GMAIL_API_BASE}/messages/{ref['id']}",
+                    headers=headers,
+                    params={"format": "metadata", "metadataHeaders": ["From", "Subject", "Date"]},
+                )
+                m_resp.raise_for_status()
+                m = m_resp.json()
+                hdrs = {h["name"]: h["value"] for h in (m.get("payload") or {}).get("headers") or []}
+                messages.append({
+                    "id": m["id"],
+                    "thread_id": m.get("threadId"),
+                    "from": hdrs.get("From", ""),
+                    "subject": hdrs.get("Subject", ""),
+                    "date": hdrs.get("Date", ""),
+                    "snippet": m.get("snippet", ""),
+                })
+        return {"connected": True, "query": query, "messages": messages}
+
+    if name == "gmail_get_message":
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.get(
+                f"{GMAIL_API_BASE}/messages/{args['message_id']}",
+                headers=headers,
+                params={"format": "full"},
+            )
+            resp.raise_for_status()
+            m = resp.json()
+        hdrs = {h["name"]: h["value"] for h in (m.get("payload") or {}).get("headers") or []}
+        body = _extract_plain_body(m.get("payload") or {})[:4000]
+        return {
+            "id": m["id"],
+            "thread_id": m.get("threadId"),
+            "from": hdrs.get("From", ""),
+            "to": hdrs.get("To", ""),
+            "subject": hdrs.get("Subject", ""),
+            "date": hdrs.get("Date", ""),
+            "body": body,
+        }
+
+    if name == "gmail_create_draft":
+        msg = EmailMessage()
+        msg["To"] = args["to"]
+        msg["Subject"] = args["subject"]
+        msg.set_content(args["body"])
+        raw = base64.urlsafe_b64encode(msg.as_bytes()).decode("utf-8")
+        draft_body: dict[str, Any] = {"message": {"raw": raw}}
+        if args.get("thread_id"):
+            draft_body["message"]["threadId"] = args["thread_id"]
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(f"{GMAIL_API_BASE}/drafts", headers=headers, json=draft_body)
+            resp.raise_for_status()
+            created = resp.json()
+        return {
+            "draft_id": created.get("id"),
+            "to": args["to"],
+            "subject": args["subject"],
+            "status": "SAVED_IN_DRAFTS",
+            "note": "Saved to Gmail Drafts only. Review and click Send manually in Gmail.",
+        }
+
+    if name == "calendar_list_events":
+        days_ahead = min(int(args.get("days_ahead", 7)), 60)
+        max_results = min(int(args.get("max_results", 15)), 50)
+        now = datetime.now(timezone.utc)
+        time_min = now.isoformat()
+        time_max = (now + timedelta(days=days_ahead)).isoformat()
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.get(
+                f"{CALENDAR_API_BASE}/events",
+                headers=headers,
+                params={
+                    "timeMin": time_min,
+                    "timeMax": time_max,
+                    "singleEvents": "true",
+                    "orderBy": "startTime",
+                    "maxResults": max_results,
+                },
+            )
+            resp.raise_for_status()
+            items = resp.json().get("items") or []
+        events = [
+            {
+                "event_id": ev.get("id"),
+                "title": ev.get("summary", "(No title)"),
+                "start": (ev.get("start") or {}).get("dateTime") or (ev.get("start") or {}).get("date"),
+                "end": (ev.get("end") or {}).get("dateTime") or (ev.get("end") or {}).get("date"),
+                "attendees": [a.get("email") for a in ev.get("attendees") or [] if a.get("email")],
+                "location": ev.get("location", ""),
             }
-        return {"connected": True, "tool": name, "args": args}
+            for ev in items
+        ]
+        return {"connected": True, "events": events}
 
     raise KeyError(f"Unknown productivity tool: {name}")

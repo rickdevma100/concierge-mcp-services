@@ -6,8 +6,8 @@ FROM nousresearch/hermes-agent:${HERMES_TAG}
 USER root
 
 # Create unprivileged runtime user matching Helm securityContext (uid/gid 10001)
-RUN (getent group 10001 || groupadd -g 10001 hermes) \
-    && (id -u 10001 >/dev/null 2>&1 || useradd -u 10001 -g 10001 -m -d /opt/data -s /usr/sbin/nologin hermes) \
+RUN (getent group 10001 >/dev/null || groupadd -g 10001 concierge) \
+    && (id -u 10001 >/dev/null 2>&1 || useradd -u 10001 -g 10001 -M -d /opt/data -s /usr/sbin/nologin concierge) \
     && mkdir -p /opt/data/skills /opt/data/memories /opt/data/sessions /etc/hermes-defaults \
     && chown -R 10001:10001 /opt/data
 

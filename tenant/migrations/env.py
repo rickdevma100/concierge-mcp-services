@@ -1,14 +1,13 @@
 from __future__ import annotations
 
+import logging
 import os
-from logging.config import fileConfig
 
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
+logging.basicConfig(level=logging.INFO)
 config = context.config
-if config.config_file_name is not None:
-    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 db_url = os.getenv("DATABASE_URL")
 if db_url:

@@ -1,10 +1,10 @@
-"""Local-first OpenAI-compatible LLM queue & router for multi-tenant Hermes silos.
+"""Multi-tenant OpenAI-compatible LLM router for Hermes silos.
 
-Prevents noisy-neighbor starvation on a single local llama-server by enforcing:
-1. Per-tenant HMAC token authentication (<slug>.<hmac_sha256>).
-2. Per-tenant concurrency caps.
-3. Priority queuing (interactive chat preempts background morning briefings/embeddings).
-4. Optional per-tenant cloud fallback headers when configured.
+Supports:
+1. Per-tenant HMAC token authentication (<slug>.<hmac_sha256>) so tenant pods never hold platform cloud keys.
+2. Platform-level OpenAI upstream (UPSTREAM_PROVIDER=openai with OPENAI_API_KEY from OpenBao) with full SSE streaming.
+3. Local llama-server upstream (UPSTREAM_PROVIDER=local) with two-lane priority semaphore & per-tenant concurrency caps.
+4. Optional per-tenant cloud fallback headers.
 """
 
 from __future__ import annotations
@@ -20,6 +20,9 @@ import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+UPSTREAM_PROVIDER = os.getenv("UPSTREAM_PROVIDER", "local").lower()
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
 LOCAL_LLM_BASE_URL = os.getenv("LOCAL_LLM_BASE_URL", "http://192.168.2.1:9090/v1").rstrip("/")
 LOCAL_EMBEDDING_BASE_URL = os.getenv("LOCAL_EMBEDDING_BASE_URL", LOCAL_LLM_BASE_URL).rstrip("/")
 ROUTER_HMAC_SECRET = os.getenv("ROUTER_HMAC_SECRET", "")
@@ -93,7 +96,7 @@ def verify_tenant_token(authorization: str | None, secret: str = ROUTER_HMAC_SEC
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     global http_client
-    http_client = httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=10.0))
+    http_client = httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=15.0))
     yield
     await http_client.aclose()
 
@@ -105,9 +108,45 @@ app = FastAPI(title="Concierge LLM Router", lifespan=lifespan)
 async def healthz() -> dict[str, object]:
     return {
         "status": "ok",
+        "upstream_provider": UPSTREAM_PROVIDER,
+        "openai_configured": bool(OPENAI_API_KEY),
         "local_llm_base_url": LOCAL_LLM_BASE_URL,
-        "max_local_concurrency": MAX_LOCAL_CONCURRENCY,
     }
+
+
+async def _forward_request(
+    upstream_url: str,
+    payload: dict,
+    headers: dict[str, str],
+    is_stream: bool,
+    on_done=None,
+):
+    assert http_client is not None
+    if is_stream:
+        req = http_client.build_request("POST", upstream_url, json=payload, headers=headers)
+        upstream_resp = await http_client.send(req, stream=True)
+
+        async def _stream():
+            try:
+                async for chunk in upstream_resp.aiter_bytes():
+                    yield chunk
+            finally:
+                await upstream_resp.aclose()
+                if on_done:
+                    on_done()
+
+        return StreamingResponse(
+            _stream(),
+            status_code=upstream_resp.status_code,
+            media_type=upstream_resp.headers.get("content-type", "text/event-stream"),
+        )
+
+    try:
+        resp = await http_client.post(upstream_url, json=payload, headers=headers)
+        return JSONResponse(status_code=resp.status_code, content=resp.json())
+    finally:
+        if on_done:
+            on_done()
 
 
 async def _proxy_openai(
@@ -118,51 +157,56 @@ async def _proxy_openai(
     cloud_provider: str | None,
     cloud_api_key: str | None,
 ):
-    assert http_client is not None
     payload = await request.json()
     is_stream = bool(payload.get("stream", False))
 
-    # Optional per-tenant cloud fallback bypasses the local GPU semaphore.
+    # 1. Per-tenant explicit cloud override headers
     if cloud_provider and cloud_api_key and cloud_provider in CLOUD_PROVIDER_URLS:
         upstream_url = f"{CLOUD_PROVIDER_URLS[cloud_provider]}{path}"
         headers = {"Authorization": f"Bearer {cloud_api_key}", "Content-Type": "application/json"}
-        resp = await http_client.post(upstream_url, json=payload, headers=headers)
-        return JSONResponse(status_code=resp.status_code, content=resp.json())
+        return await _forward_request(upstream_url, payload, headers, is_stream)
 
+    # 2. Platform-wide OpenAI upstream (default when UPSTREAM_PROVIDER=openai and OPENAI_API_KEY is set)
+    if UPSTREAM_PROVIDER == "openai" and OPENAI_API_KEY:
+        upstream_url = f"{OPENAI_BASE_URL}{path}"
+        headers = {"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type": "application/json"}
+        return await _forward_request(upstream_url, payload, headers, is_stream)
+
+    # 3. Local llama-server fallback with priority queueing & per-tenant semaphore
     base_url = LOCAL_EMBEDDING_BASE_URL if path.startswith("/embeddings") else LOCAL_LLM_BASE_URL
     upstream_url = f"{base_url}{path}"
     tenant_sem = tenant_semaphores[tenant_slug]
 
     await tenant_sem.acquire()
     await global_gate.acquire(priority=priority)
+    released = False
+
+    def _release():
+        nonlocal released
+        if not released:
+            released = True
+            global_gate.release()
+            tenant_sem.release()
+
     try:
-        if is_stream:
-            req = http_client.build_request("POST", upstream_url, json=payload)
-            upstream_resp = await http_client.send(req, stream=True)
-
-            async def _stream():
-                try:
-                    async for chunk in upstream_resp.aiter_bytes():
-                        yield chunk
-                finally:
-                    await upstream_resp.aclose()
-                    global_gate.release()
-                    tenant_sem.release()
-
-            return StreamingResponse(
-                _stream(),
-                status_code=upstream_resp.status_code,
-                media_type=upstream_resp.headers.get("content-type", "text/event-stream"),
-            )
-
-        resp = await http_client.post(upstream_url, json=payload)
-        global_gate.release()
-        tenant_sem.release()
-        return JSONResponse(status_code=resp.status_code, content=resp.json())
+        return await _forward_request(upstream_url, payload, {"Content-Type": "application/json"}, is_stream, on_done=_release)
     except Exception:
-        global_gate.release()
-        tenant_sem.release()
+        _release()
         raise
+
+
+@app.get("/v1/models")
+async def list_models(authorization: str | None = Header(default=None)):
+    verify_tenant_token(authorization)
+    assert http_client is not None
+    if UPSTREAM_PROVIDER == "openai" and OPENAI_API_KEY:
+        resp = await http_client.get(
+            f"{OPENAI_BASE_URL}/models",
+            headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
+        )
+        return JSONResponse(status_code=resp.status_code, content=resp.json())
+    resp = await http_client.get(f"{LOCAL_LLM_BASE_URL}/models")
+    return JSONResponse(status_code=resp.status_code, content=resp.json())
 
 
 @app.post("/v1/chat/completions")
@@ -176,6 +220,20 @@ async def chat_completions(
     slug = verify_tenant_token(authorization)
     return await _proxy_openai(
         "/chat/completions", request, slug, x_concierge_priority.lower(), x_cloud_provider, x_cloud_api_key
+    )
+
+
+@app.post("/v1/responses")
+async def responses_api(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_concierge_priority: str = Header(default="high"),
+    x_cloud_provider: str | None = Header(default=None),
+    x_cloud_api_key: str | None = Header(default=None),
+):
+    slug = verify_tenant_token(authorization)
+    return await _proxy_openai(
+        "/responses", request, slug, x_concierge_priority.lower(), x_cloud_provider, x_cloud_api_key
     )
 
 

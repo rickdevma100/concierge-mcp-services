@@ -18,8 +18,8 @@ RUN chmod 0755 /usr/local/bin/hermes-entrypoint.sh /etc/hermes-hooks/pre_tool_gu
 
 USER 10001:10001
 ENV HERMES_HOME=/opt/data \
-    HERMES_DASHBOARD=true \
+    HERMES_ACCEPT_HOOKS=1 \
     HOME=/opt/data
 
-EXPOSE 9119
+EXPOSE 9120
 ENTRYPOINT ["/usr/local/bin/hermes-entrypoint.sh"]

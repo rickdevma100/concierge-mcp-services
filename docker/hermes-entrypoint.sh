@@ -11,7 +11,7 @@ export HERMES_ACCEPT_HOOKS="${HERMES_ACCEPT_HOOKS:-1}"
 
 mkdir -p "${DATA_DIR}/skills" "${DATA_DIR}/memories" "${DATA_DIR}/sessions"
 
-# 1. Always enforce immutable hardened config.yaml (locks disabled_toolsets, hooks.pre_tool_call, and mcp_servers)
+# 1. Always enforce immutable hardened config.yaml (locks disabled_toolsets, hooks.pre_tool_call, webapp, and mcp_servers)
 if [ -f "${DEFAULTS_DIR}/config.yaml" ]; then
   cp "${DEFAULTS_DIR}/config.yaml" "${DATA_DIR}/config.yaml"
 fi
@@ -31,6 +31,5 @@ if [ -f "${DEFAULTS_DIR}/SOUL.md" ] && [ ! -f "${DATA_DIR}/SOUL.md" ]; then
   cp "${DEFAULTS_DIR}/SOUL.md" "${DATA_DIR}/SOUL.md"
 fi
 
-# 4. Run Hermes messaging/cron gateway in background and Web Dashboard in foreground on :9119
-hermes gateway &
-exec hermes dashboard --host "${HERMES_DASHBOARD_HOST:-0.0.0.0}" --port "${HERMES_DASHBOARD_PORT:-9119}" --no-open
+# 4. Run unified single-process Hermes Gateway (serves Webapp + Hermes Desktop + messaging/crons on webapp.port 9120)
+exec hermes gateway

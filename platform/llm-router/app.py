@@ -168,6 +168,8 @@ async def _proxy_openai(
 
     # 2. Platform-wide OpenAI upstream (default when UPSTREAM_PROVIDER=openai and OPENAI_API_KEY is set)
     if UPSTREAM_PROVIDER == "openai" and OPENAI_API_KEY:
+        if path == "/chat/completions" and payload.get("tools") and "luna" in str(payload.get("model", "")).lower():
+            payload["reasoning_effort"] = "none"
         upstream_url = f"{OPENAI_BASE_URL}{path}"
         headers = {"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type": "application/json"}
         return await _forward_request(upstream_url, payload, headers, is_stream)

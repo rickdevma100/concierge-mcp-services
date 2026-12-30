@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import os
 from typing import Any
@@ -9,13 +10,15 @@ from urllib.parse import urlencode
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import text
 
 from .approval_gate import ApprovalGate
 from .crypto import build_signed_oauth_state, encrypt_secret
 from .db import PostgresApprovalStore, create_db_engine
-from .modules import dailylife, finance, productivity, research
+from .modules import browsing, dailylife, finance, productivity, research
 
 TENANT_SLUG = os.getenv("TENANT_SLUG", "example")
 MCP_INTERNAL_TOKEN = os.getenv("MCP_INTERNAL_TOKEN", "")
@@ -27,6 +30,8 @@ GOOGLE_OAUTH_CLIENT_ID = os.getenv("GOOGLE_OAUTH_CLIENT_ID", "")
 GOOGLE_OAUTH_CLIENT_SECRET = os.getenv("GOOGLE_OAUTH_CLIENT_SECRET", "")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_ALLOWED_USER_ID = os.getenv("TELEGRAM_ALLOWED_USER_ID", "")
+ENABLE_BROWSING = os.getenv("ENABLE_BROWSING", "false").lower() in ("1", "true", "yes")
+BROWSING_INGEST_TOKEN = os.getenv("BROWSING_INGEST_TOKEN", "")
 
 # Least-privilege Google scopes: Gmail read + draft only (NO gmail.send, NO gmail.modify) + Calendar events
 GOOGLE_SCOPES = " ".join([
@@ -44,15 +49,50 @@ approval_gate = ApprovalGate(
     telegram_allowed_user_id=TELEGRAM_ALLOWED_USER_ID,
 )
 productivity.register_productivity_executors(approval_gate, engine)
+browsing.register_browsing_executors(approval_gate, engine)
 
 app = FastAPI(title=f"Concierge MCP Suite ({TENANT_SLUG})")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origin_regex=r"^chrome-extension://[a-z]{32}$",
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "ngrok-skip-browser-warning"],
+)
 
 DOMAIN_SCHEMAS = {
     "productivity": productivity.TOOLS_SCHEMA,
     "finance": finance.TOOLS_SCHEMA,
     "research": research.TOOLS_SCHEMA,
     "dailylife": dailylife.TOOLS_SCHEMA,
+    "browsing": browsing.TOOLS_SCHEMA,
 }
+
+
+class BrowsingVisitIn(BaseModel):
+    url: str = Field(..., max_length=4096)
+    title: str = Field(default="", max_length=1000)
+    visited_at: str | int | float
+    transition_type: str = Field(default="link", max_length=64)
+    device_label: str | None = Field(default=None, max_length=80)
+    chrome_visit_id: str | None = Field(default=None, max_length=120)
+    client_visit_key: str | None = Field(default=None, max_length=120)
+
+
+class BrowsingBatchIn(BaseModel):
+    device_label: str = Field(default="default", max_length=80)
+    visits: list[BrowsingVisitIn] = Field(default_factory=list, max_length=browsing.MAX_BATCH_SIZE)
+
+
+def _require_browsing_auth(authorization: str | None) -> None:
+    if not ENABLE_BROWSING:
+        raise HTTPException(status_code=404, detail="Browsing history module is not enabled for this tenant")
+    if not BROWSING_INGEST_TOKEN:
+        raise HTTPException(status_code=503, detail="BROWSING_INGEST_TOKEN is not configured on this silo")
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing browsing ingest Bearer token")
+    token = authorization.removeprefix("Bearer ").strip()
+    if not hmac.compare_digest(token, BROWSING_INGEST_TOKEN):
+        raise HTTPException(status_code=403, detail="Invalid browsing ingest token")
 
 
 def _require_internal_auth(authorization: str | None) -> None:
@@ -109,6 +149,10 @@ async def mcp_jsonrpc(
                 result = await finance.handle_finance_tool(tool_name, args, engine)
             elif domain == "research":
                 result = await research.handle_research_tool(tool_name, args, engine)
+            elif domain == "browsing":
+                if not ENABLE_BROWSING:
+                    raise HTTPException(status_code=404, detail="Browsing history module is not enabled")
+                result = await browsing.handle_browsing_tool(tool_name, args, engine, approval_gate)
             else:
                 result = await dailylife.handle_dailylife_tool(tool_name, args, engine)
             return {
@@ -120,6 +164,35 @@ async def mcp_jsonrpc(
             return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32000, "message": str(exc)}}
 
     return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+@app.get("/api/browsing/health")
+async def browsing_health(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    _require_browsing_auth(authorization)
+    return {
+        "status": "ok",
+        "tenant": TENANT_SLUG,
+        "retention_days": browsing.get_retention_days(),
+        "max_batch_size": browsing.MAX_BATCH_SIZE,
+    }
+
+
+@app.post("/api/browsing/visits")
+async def ingest_browsing_visits(
+    payload: BrowsingBatchIn,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _require_browsing_auth(authorization)
+    visit_dicts = [v.model_dump() for v in payload.visits]
+    try:
+        return await asyncio.to_thread(
+            browsing.ingest_visits_batch,
+            engine,
+            visit_dicts,
+            default_device_label=payload.device_label,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/connect/google")

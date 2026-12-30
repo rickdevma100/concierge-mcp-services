@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Hermes Browsing Sync — Settings</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body class="options-body">
+  <div class="card">
+    <h1>Hermes Concierge — Browsing History Sync</h1>
+    <p class="muted">
+      Incognito windows, local/private IPs, sensitive query parameters (OAuth codes, tokens, trackers),
+      and denylisted domains are stripped locally before any visit leaves Chrome.
+    </p>
+
+    <label for="tenant-url">Tenant Base URL</label>
+    <input id="tenant-url" type="url" placeholder="https://alice.concierge.example.com" />
+
+    <label for="api-token">Browsing Ingest Token (<code>BROWSING_INGEST_TOKEN</code>)</label>
+    <input id="api-token" type="password" placeholder="Paste per-tenant token from OpenBao" />
+
+    <label for="device-label">Device / Chrome Profile Label</label>
+    <input id="device-label" type="text" placeholder="MacBook Personal" maxlength="80" />
+
+    <label for="sync-interval">Automatic Sync Interval (minutes, 5–1440)</label>
+    <input id="sync-interval" type="number" min="5" max="1440" value="15" />
+
+    <div class="checkbox-row">
+      <input id="sync-enabled" type="checkbox" checked />
+      <label for="sync-enabled" style="margin: 0;">Enable automatic background sync</label>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <h2>Domain Privacy Denylist (one domain per line)</h2>
+      <button id="reset-denylist-btn" type="button">Reset Defaults</button>
+    </div>
+    <p class="muted">Exact domains and all their subdomains are excluded locally before sync.</p>
+    <textarea id="denylist"></textarea>
+
+    <div class="btn-group">
+      <button id="save-btn" class="primary" type="button">Save Settings &amp; Grant Origin Access</button>
+      <button id="test-btn" type="button">Test Connection</button>
+    </div>
+    <div id="status" class="status-box" hidden></div>
+  </div>
+
+  <script type="module" src="options.js"></script>
+</body>
+</html>

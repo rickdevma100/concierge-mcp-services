@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Hermes Browsing Sync</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body class="popup-body">
+  <div class="card">
+    <div class="row">
+      <h1>Hermes History Sync</h1>
+      <span id="status-badge" class="badge">Loading</span>
+    </div>
+    <div class="kv">
+      <div class="k">Device</div><div id="device-label">—</div>
+      <div class="k">Last Sync</div><div id="last-sync">Never</div>
+      <div class="k">Queued</div><div id="pending-count">0</div>
+      <div class="k">Last Batch</div><div id="last-batch">—</div>
+    </div>
+    <div id="feedback" class="status-box" hidden></div>
+  </div>
+
+  <div class="card">
+    <div class="btn-group">
+      <button id="sync-now-btn" class="primary">Sync Now</button>
+      <button id="options-btn">Settings</button>
+    </div>
+    <div class="muted" style="margin-top: 10px;">One-time initial backfill:</div>
+    <div class="btn-group">
+      <button class="backfill-btn" data-days="7">Backfill 7d</button>
+      <button class="backfill-btn" data-days="14">Backfill 14d</button>
+      <button class="backfill-btn" data-days="30">Backfill 30d</button>
+    </div>
+  </div>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

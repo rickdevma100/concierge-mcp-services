@@ -115,6 +115,7 @@ TOOLS_SCHEMA = [
         "name": "browsing_analytics",
         "description": (
             "Summarize Chrome browsing activity over a date range: total visits, unique pages, top domains, "
+            "top unique pages/titles (great for categorizing activity on a specific site like youtube.com), "
             "daily trend, hour-of-day distribution (tenant timezone), and per-device breakdown."
         ),
         "inputSchema": {
@@ -123,8 +124,14 @@ TOOLS_SCHEMA = [
                 "days": {"type": "integer", "default": 7, "description": "Lookback window in days if start_date not set"},
                 "start_date": {"type": "string", "description": "Optional start date YYYY-MM-DD"},
                 "end_date": {"type": "string", "description": "Optional end date YYYY-MM-DD inclusive"},
+                "domain": {"type": "string", "description": "Optional domain filter (e.g. youtube.com) for per-site breakdown"},
                 "device_label": {"type": "string", "description": "Optional device/profile filter"},
                 "top_domains_limit": {"type": "integer", "default": 15},
+                "top_pages_limit": {
+                    "type": "integer",
+                    "default": 50,
+                    "description": "Max unique pages/videos to return grouped by visit count (up to 200)",
+                },
             },
         },
     },
@@ -1040,21 +1047,27 @@ async def handle_browsing_tool(
     if name == "browsing_analytics":
         days = min(max(1, int(args.get("days", 7))), 365)
         top_limit = min(max(1, int(args.get("top_domains_limit", 15))), 50)
+        top_pages_limit = min(max(0, int(args.get("top_pages_limit", 50))), 200)
         start_utc, end_utc = _parse_date_bounds(
             start_date=args.get("start_date"),
             end_date=args.get("end_date"),
             default_days=days if not args.get("start_date") else None,
         )
+        domain = (args.get("domain") or "").strip().lower().lstrip(".")
         device_label = (args.get("device_label") or "").strip()
 
         clauses = ["1=1"]
-        params: dict[str, Any] = {"tz": str(tz), "top_limit": top_limit}
+        params: dict[str, Any] = {"tz": str(tz), "top_limit": top_limit, "top_pages_limit": top_pages_limit}
         if start_utc is not None:
             clauses.append("v.visited_at >= :start_utc")
             params["start_utc"] = start_utc
         if end_utc is not None:
             clauses.append("v.visited_at < :end_utc")
             params["end_utc"] = end_utc
+        if domain:
+            clauses.append("(p.domain = :domain OR p.domain LIKE :domain_sub)")
+            params["domain"] = domain
+            params["domain_sub"] = f"%.{domain}"
         if device_label:
             clauses.append("v.device_label = :device_label")
             params["device_label"] = device_label
@@ -1087,6 +1100,35 @@ async def handle_browsing_tool(
                 """),
                 params,
             ).mappings().all()
+
+            top_pages = []
+            if top_pages_limit > 0:
+                page_rows = conn.execute(
+                    text(f"""
+                        SELECT p.normalized_url AS url,
+                               p.domain,
+                               COALESCE(NULLIF(p.latest_title, ''), MAX(v.title), '') AS title,
+                               COUNT(*)::int AS visits,
+                               MAX(v.visited_at) AS last_visited_at
+                        FROM browsing_visits v
+                        JOIN browsing_pages p ON p.id = v.page_id
+                        WHERE {where_sql}
+                        GROUP BY p.id, p.normalized_url, p.domain, p.latest_title
+                        ORDER BY visits DESC, last_visited_at DESC
+                        LIMIT :top_pages_limit
+                    """),
+                    params,
+                ).mappings().all()
+                top_pages = [
+                    {
+                        "title": r["title"],
+                        "url": r["url"],
+                        "domain": r["domain"],
+                        "visits": int(r["visits"]),
+                        "last_visited_at": r["last_visited_at"].astimezone(tz).isoformat(),
+                    }
+                    for r in page_rows
+                ]
 
             daily = conn.execute(
                 text(f"""
@@ -1127,12 +1169,20 @@ async def handle_browsing_tool(
                 params,
             ).mappings().all()
 
+        total_visits = int(totals["total_visits"])
+        covered_visits = sum(p["visits"] for p in top_pages)
+        coverage_pct = round((covered_visits / total_visits) * 100.0, 1) if total_visits > 0 else 0.0
+
         return {
             "timezone": str(tz),
-            "total_visits": int(totals["total_visits"]),
+            "domain_filter": domain or None,
+            "total_visits": total_visits,
             "unique_pages": int(totals["unique_pages"]),
             "unique_domains": int(totals["unique_domains"]),
             "top_domains": [dict(r) for r in top_domains],
+            "top_pages": top_pages,
+            "top_pages_visits_covered": covered_visits,
+            "top_pages_coverage_pct": coverage_pct,
             "daily_trend": [dict(r) for r in daily],
             "hourly_distribution": [dict(r) for r in hourly],
             "devices": [dict(r) for r in devices],

@@ -137,6 +137,12 @@ class TestBrowsingModule(unittest.TestCase):
         })
         self.assertFalse(allowed)
 
+    def test_browsing_analytics_schema_supports_domain_and_top_pages(self) -> None:
+        analytics_tool = next(t for t in browsing.TOOLS_SCHEMA if t["name"] == "browsing_analytics")
+        props = analytics_tool["inputSchema"]["properties"]
+        self.assertIn("domain", props)
+        self.assertIn("top_pages_limit", props)
+
 
 if __name__ == "__main__":
     unittest.main()

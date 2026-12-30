@@ -74,15 +74,15 @@ def chunk_text(content: str, chunk_size: int = 600, overlap: int = 100) -> list[
 def _get_embedder():
     from fastembed import TextEmbedding
 
-    return TextEmbedding(EMBEDDING_MODEL_NAME, cache_dir=EMBEDDING_CACHE_DIR)
+    return TextEmbedding(EMBEDDING_MODEL_NAME, cache_dir=EMBEDDING_CACHE_DIR, threads=1)
 
 
-def _embed_texts(texts: list[str]) -> list[list[float]] | None:
+def _embed_texts(texts: list[str], batch_size: int = 16) -> list[list[float]] | None:
     if not texts:
         return []
     try:
         embedder = _get_embedder()
-        return [vec.tolist() for vec in embedder.embed(texts)]
+        return [vec.tolist() for vec in embedder.embed(texts, batch_size=batch_size)]
     except Exception:
         return None
 

@@ -1,7 +1,7 @@
 import { DEFAULT_DENYLIST_DOMAINS, normalizeDenylist, sanitizeUrl } from "./sanitizer.js";
 
 const ALARM_NAME = "concierge-history-sync";
-const BATCH_SIZE = 200;
+const BATCH_SIZE = 50;
 const MAX_PENDING_QUEUE = 10000;
 const DEFAULT_SETTINGS = {
   tenantUrl: "",

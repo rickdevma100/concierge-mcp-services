@@ -296,7 +296,7 @@ def build_embedding_text(title: str, domain: str, normalized_url: str) -> str:
         pairs = [f"{k} {v}" for k, v in parse_qsl(parsed.query)]
         query_tokens = " ".join(pairs)
     parts = [p for p in (title.strip(), domain.strip(), path_tokens, query_tokens) if p]
-    return " | ".join(parts)[:500]
+    return " | ".join(parts)[:300]
 
 
 def _parse_visited_at(raw_value: Any) -> datetime | None:
@@ -583,10 +583,14 @@ def ingest_visits_batch(
 
     pages_embedded = 0
     if embed and pages_needing_embed:
-        vectors = _embed_texts([txt for _, txt in pages_needing_embed])
-        if vectors:
+        micro_batch_size = 16
+        for start in range(0, len(pages_needing_embed), micro_batch_size):
+            chunk = pages_needing_embed[start : start + micro_batch_size]
+            vectors = _embed_texts([txt for _, txt in chunk], batch_size=micro_batch_size)
+            if not vectors:
+                break
             with engine.begin() as conn:
-                for (pid, txt), vec in zip(pages_needing_embed, vectors):
+                for (pid, txt), vec in zip(chunk, vectors):
                     conn.execute(
                         text("""
                             UPDATE browsing_pages

@@ -7,6 +7,7 @@ Security contract:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import os
 from datetime import datetime, timedelta, timezone
@@ -28,12 +29,23 @@ CALENDAR_API_BASE = "https://www.googleapis.com/calendar/v3/calendars/primary"
 TOOLS_SCHEMA = [
     {
         "name": "gmail_list_recent",
-        "description": "Read-only: list recent emails (id, from, subject, date, snippet) from the client's connected Gmail account.",
+        "description": (
+            "Read-only: list recent emails (id, from, subject, date, snippet, label_ids) from the client's "
+            "connected Gmail account. Supports up to 200 messages per call plus page_token pagination."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "default": "is:unread"},
-                "max_results": {"type": "integer", "default": 10},
+                "max_results": {
+                    "type": "integer",
+                    "default": 25,
+                    "description": "Messages to return per call (1-200; use 100-200 for weekly reports)",
+                },
+                "page_token": {
+                    "type": "string",
+                    "description": "Optional next_page_token from a previous call to fetch additional pages",
+                },
             },
         },
     },
@@ -336,34 +348,55 @@ async def handle_productivity_tool(
 
     if name == "gmail_list_recent":
         query = args.get("query", "is:unread")
-        max_results = min(int(args.get("max_results", 10)), 25)
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        max_results = min(max(1, int(args.get("max_results", 25))), 200)
+        page_token = (args.get("page_token") or "").strip()
+        list_params: dict[str, Any] = {"q": query, "maxResults": max_results}
+        if page_token:
+            list_params["pageToken"] = page_token
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.get(
                 f"{GMAIL_API_BASE}/messages",
                 headers=headers,
-                params={"q": query, "maxResults": max_results},
+                params=list_params,
             )
             resp.raise_for_status()
-            msg_refs = resp.json().get("messages") or []
-            messages = []
-            for ref in msg_refs:
-                m_resp = await client.get(
-                    f"{GMAIL_API_BASE}/messages/{ref['id']}",
-                    headers=headers,
-                    params={"format": "metadata", "metadataHeaders": ["From", "Subject", "Date"]},
-                )
-                m_resp.raise_for_status()
-                m = m_resp.json()
-                hdrs = {h["name"]: h["value"] for h in (m.get("payload") or {}).get("headers") or []}
-                messages.append({
-                    "id": m["id"],
-                    "thread_id": m.get("threadId"),
-                    "from": hdrs.get("From", ""),
-                    "subject": hdrs.get("Subject", ""),
-                    "date": hdrs.get("Date", ""),
-                    "snippet": m.get("snippet", ""),
-                })
-        return {"connected": True, "query": query, "messages": messages}
+            list_data = resp.json()
+            msg_refs = list_data.get("messages") or []
+            next_page_token = list_data.get("nextPageToken")
+            result_size_estimate = int(list_data.get("resultSizeEstimate", len(msg_refs)))
+
+            sem = asyncio.Semaphore(15)
+
+            async def _fetch_meta(ref: dict[str, Any]) -> dict[str, Any]:
+                async with sem:
+                    m_resp = await client.get(
+                        f"{GMAIL_API_BASE}/messages/{ref['id']}",
+                        headers=headers,
+                        params={"format": "metadata", "metadataHeaders": ["From", "Subject", "Date"]},
+                    )
+                    m_resp.raise_for_status()
+                    m = m_resp.json()
+                    hdrs = {h["name"]: h["value"] for h in (m.get("payload") or {}).get("headers") or []}
+                    return {
+                        "id": m["id"],
+                        "thread_id": m.get("threadId"),
+                        "from": hdrs.get("From", ""),
+                        "subject": hdrs.get("Subject", ""),
+                        "date": hdrs.get("Date", ""),
+                        "snippet": m.get("snippet", ""),
+                        "label_ids": m.get("labelIds") or [],
+                    }
+
+            messages = list(await asyncio.gather(*(_fetch_meta(ref) for ref in msg_refs)))
+        return {
+            "connected": True,
+            "query": query,
+            "count": len(messages),
+            "result_size_estimate": result_size_estimate,
+            "next_page_token": next_page_token,
+            "messages": messages,
+        }
 
     if name == "gmail_get_message":
         async with httpx.AsyncClient(timeout=20.0) as client:

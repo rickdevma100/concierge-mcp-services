@@ -67,6 +67,10 @@ class TestConciergeSecurityAndCore(unittest.TestCase):
         self.assertNotIn("gmail_send_email", tool_names)
         self.assertNotIn("gmail_delete_message", tool_names)
 
+        gmail_list_tool = next(t for t in PROD_TOOLS if t["name"] == "gmail_list_recent")
+        self.assertIn("page_token", gmail_list_tool["inputSchema"]["properties"])
+        self.assertIn("max_results", gmail_list_tool["inputSchema"]["properties"])
+
         # Verify mcp_server GOOGLE_SCOPES never requests gmail.send or gmail.modify scope URLs
         mcp_src = (ROOT / "tenant" / "app" / "mcp_server.py").read_text()
         self.assertNotIn("googleapis.com/auth/gmail.send", mcp_src)

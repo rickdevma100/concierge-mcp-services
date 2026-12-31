@@ -153,7 +153,7 @@ jobs:
           repository: rickdevma100/concierge-gitops
           token: ${{ secrets.GITOPS_PAT }}
 
-      - name: Update Platform Image Tags and Push to GitOps Repo
+      - name: Update Platform and Tenant Image Tags and Push to GitOps Repo
         if: steps.check_pat.outputs.enabled == 'true'
         run: |
           TAG="sha-${GITHUB_SHA::12}"
@@ -162,5 +162,10 @@ jobs:
           git pull --rebase
           yq -i ".llmRouter.image.tag = \"$TAG\"" environments/platform/values.yaml
           yq -i ".oauthRelay.image.tag = \"$TAG\"" environments/platform/values.yaml
-          git add environments/platform/values.yaml
-          git diff --staged --quiet || (git commit -m "deploy(platform): bump concierge platform images to $TAG" && git push)
+          for tf in environments/tenants/*/values.yaml; do
+            [ -f "$tf" ] || continue
+            yq -i ".mcpSuite.image.tag = \"$TAG\"" "$tf"
+            yq -i ".hermes.image.tag = \"$TAG\"" "$tf"
+          done
+          git add environments/platform/values.yaml environments/tenants/*/values.yaml
+          git diff --staged --quiet || (git commit -m "deploy: bump platform and tenant images to $TAG" && git push)
